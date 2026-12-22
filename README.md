@@ -1,256 +1,72 @@
 # QueueKit
 
-> A minimal, self-hosted job queue and scheduler written in Go.
-> Think Sidekiq/BullMQ, but "boring Go" with HTML templates and Postgres/Redis under the hood.
+A Go job queue with PostgreSQL and Redis backends, retry policies, a CLI and an HTML dashboard. Follow a job from the [enqueue handler](internal/httpapi/handlers.go) to the [worker](internal/worker/worker.go) to see where an attempt succeeds, fails or runs out of retries.
 
-QueueKit is a background job system for services that need retries, backoff, and scheduled work without dragging in a huge stack or JS-heavy dashboards.
+## See a retry without a database
 
-- **Concurrency-first**: built with Go's goroutines and channels.
-- **Job queues + scheduled jobs**: fire-and-forget work and cron-style recurring jobs.
-- **Retries & backoff**: configurable fixed/exponential strategies, dead-letter queue.
-- **Postgres / Redis**: pluggable backend for durability and speed.
-- **Dashboard**: Go `html/template` + minimal CSS, no SPA.
-- **CLI tooling**: `queuekit` for enqueueing, inspecting, and managing jobs.
+With Go 1.24 or newer, run these from the repository root.
 
----
-
-## Quick Start
-
-### With Docker Compose
-
-```bash
-docker compose up --build
+```sh
+go test ./internal/worker -run 'TestWorker_(SuccessfulJob|FailedJobNacked|NoHandlerNacks)$' -v
+go test ./internal/queue ./internal/worker ./internal/httpapi
 ```
 
-This starts Postgres, Redis, and the `queuekitd` server on port 8080.
+The [worker tests](internal/worker/worker_test.go) use a test backend. Compare a successful handler with a handler that returns an error and a job whose type has no handler. Then read [the backoff policies](internal/worker/backoff.go) to see how the next delay is chosen.
 
-- **API**: http://localhost:8080/v1/queues
-- **Dashboard**: http://localhost:8080/dashboard
+## Inspect a queued job locally
 
-### Without Docker
+Use a development machine with Docker Compose. The sample configuration publishes local service ports and contains example credentials. Keep this stack isolated from untrusted networks.
 
-```bash
-# Prerequisites: Postgres and Redis running locally
+1. Start the databases. On a fresh development database, apply the [jobs migration](internal/backend/postgres/migrations/000001_create_jobs_table.up.sql) before starting the server.
 
-export QUEUEKIT_BACKEND=postgres
-export QUEUEKIT_POSTGRES_DSN="postgres://user:pass@localhost:5432/queuekit?sslmode=disable"
-export QUEUEKIT_API_KEY="your-secret-key"
-
-go run ./cmd/queuekitd
+```sh
+docker compose up -d --wait postgres redis
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U queuekit -d queuekit < internal/backend/postgres/migrations/000001_create_jobs_table.up.sql
+docker compose up -d --build queuekitd
 ```
 
----
+2. Submit a sample task. The local example key below matches [docker-compose.yml](docker-compose.yml).
 
-## API Reference
-
-All `/v1/*` endpoints require an `Authorization: Bearer <API_KEY>` header.
-
-| Method   | Path                          | Description              |
-|----------|-------------------------------|--------------------------|
-| `POST`   | `/v1/jobs`                    | Enqueue a new job        |
-| `GET`    | `/v1/jobs/{id}`               | Get job details          |
-| `DELETE` | `/v1/jobs/{id}`               | Delete a job             |
-| `POST`   | `/v1/jobs/{id}/retry`         | Retry a failed/dead job  |
-| `POST`   | `/v1/jobs/{id}/cancel`        | Cancel a pending job     |
-| `GET`    | `/v1/queues`                  | List all queues          |
-| `GET`    | `/v1/queues/{name}/jobs`      | List jobs in a queue     |
-
-### Enqueue a Job
-
-```bash
-curl -X POST http://localhost:8080/v1/jobs \
-  -H "Authorization: Bearer your-secret-key" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "type": "send_email",
-    "queue": "emails",
-    "payload": {"to": "user@example.com", "subject": "Hello"},
-    "priority": 20,
-    "max_attempts": 5
-  }'
+```sh
+curl -fsS http://localhost:8080/v1/jobs \
+  -H 'Authorization: Bearer changeme' \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"greet","queue":"default","payload":{"name":"Ada"}}'
 ```
 
-### List Queues
+3. Look for a job ID and a `pending` status in the response. Open the [local dashboard](http://localhost:8080/dashboard) or query the same queue from a second terminal.
 
-```bash
-curl http://localhost:8080/v1/queues \
-  -H "Authorization: Bearer your-secret-key"
+```sh
+go run ./cmd/queuekit --server http://localhost:8080 --api-key changeme inspect jobs --queue default
 ```
 
-### List Jobs (with filtering)
+**What actually runs?** The [server entry point](cmd/queuekitd/main.go) creates an empty worker registry and passes no queues to its pool. The sample above demonstrates enqueueing and inspection. To process jobs, register a handler for the submitted type and configure a worker for the named queue. [The worker pool](internal/worker/pool.go) and [handler registry](internal/worker/handler.go) show both pieces.
 
-```bash
-curl "http://localhost:8080/v1/queues/emails/jobs?status=pending&limit=10" \
-  -H "Authorization: Bearer your-secret-key"
-```
+## HTTP reference
 
----
+Send the same authorization header as in the example. Replace `{id}` with the returned job ID and `{name}` with the queue name.
 
-## Dashboard
+| Request | Result |
+| --- | --- |
+| `POST /v1/jobs` | Create a job. Optional fields include `priority`, `max_attempts` and `scheduled_at`. |
+| `GET /v1/jobs/{id}` | Read the current job. |
+| `GET /v1/queues` and `GET /v1/queues/{name}/jobs` | List queues and inspect a queue’s jobs. |
+| `POST /v1/jobs/{id}/cancel` | Cancel a pending job. |
+| `POST /v1/jobs/{id}/retry` | Delete the previous record and enqueue a new job. Use the ID from the new response. |
+| `DELETE /v1/jobs/{id}` | Delete the record. |
 
-The dashboard is available at `/dashboard` and provides:
+## Find your way through the code
 
-- **Queues overview**: pending, running, completed, failed, and dead counts with health scores
-- **Queue detail**: filterable job list with status tabs and pagination
-- **Job detail**: full payload view, error details, and retry button
+| Question | Where to look |
+| --- | --- |
+| Which fields can I send? | [HTTP requests](internal/httpapi/handlers.go) and [job defaults](internal/queue/job.go) |
+| What happens after a failure? | [Worker tests](internal/worker/worker_test.go) and [job transitions](internal/queue/job_test.go) |
+| Where does the queue persist jobs? | [PostgreSQL](internal/backend/postgres/) or [Redis](internal/backend/redis/) |
+| How do I change the backend or listen address? | [Environment settings](internal/config/config.go) |
+| Can I import the worker package? | Go restricts the packages under `internal/`. External applications can use the [HTTP endpoints](internal/httpapi/server.go) or [CLI](internal/cli/). |
 
----
+Use `make build` to compile both binaries, `make test` for the full race-enabled suite and `docker compose stop` to stop the local stack.
 
-## CLI
+## License
 
-```bash
-go install ./cmd/queuekit
-
-# Or use the built binary
-./queuekit --help
-```
-
-### Configuration
-
-Create `~/.config/queuekit/config.yaml`:
-
-```yaml
-server: http://localhost:8080
-api_key: your-secret-key
-```
-
-Or pass flags directly:
-
-```bash
-queuekit --server http://localhost:8080 --api-key your-secret-key inspect queues
-```
-
-### Commands
-
-```bash
-# Enqueue a job
-queuekit enqueue send_email --queue emails --payload '{"to":"user@example.com"}'
-
-# Inspect queues
-queuekit inspect queues
-
-# Inspect jobs in a queue
-queuekit inspect jobs --queue emails --status pending --limit 20
-
-# Retry a failed job
-queuekit retry <job-id>
-
-# Cancel a pending job
-queuekit cancel <job-id>
-```
-
----
-
-## Using as a Library
-
-### Register handlers and run workers
-
-```go
-package main
-
-import (
-    "context"
-    "encoding/json"
-    "fmt"
-    "log/slog"
-
-    "github.com/reckziegelwilliam/queuekit/internal/backend/postgres"
-    "github.com/reckziegelwilliam/queuekit/internal/queue"
-    "github.com/reckziegelwilliam/queuekit/internal/worker"
-)
-
-func main() {
-    ctx := context.Background()
-    be, _ := postgres.NewFromDSN(ctx, "postgres://...")
-    defer be.Close()
-
-    registry := worker.NewRegistry()
-    registry.Register("send_email", func(ctx context.Context, job *queue.Job) error {
-        fmt.Println("Sending email for job", job.ID)
-        return nil
-    })
-
-    // Enqueue a job
-    job := queue.NewJob("send_email", "emails", json.RawMessage(`{"to":"user@example.com"}`))
-    be.Enqueue(ctx, job)
-
-    // Start workers
-    pool := worker.NewPool(be, registry, []worker.QueueConfig{
-        {Name: "emails", Concurrency: 4},
-    }, worker.WithPoolLogger(slog.Default()))
-
-    pool.Start(ctx)
-    // ... wait for shutdown signal ...
-    pool.Stop()
-}
-```
-
-See [`examples/simple/`](examples/simple/) and [`examples/cron/`](examples/cron/) for complete working examples.
-
----
-
-## Architecture
-
-```
-┌──────────┐     ┌────────────────────────────────────────┐
-│ queuekit │────▶│              queuekitd                 │
-│   (CLI)  │HTTP │  ┌──────────┐  ┌──────────────────┐   │
-└──────────┘     │  │ HTTP API │  │    Dashboard      │   │
-                 │  │  /v1/*   │  │   /dashboard/*    │   │
-                 │  └────┬─────┘  └────────┬──────────┘   │
-                 │       │                 │              │
-                 │       ▼                 ▼              │
-                 │  ┌──────────────────────────────┐      │
-                 │  │       backend.Backend         │      │
-                 │  ├──────────────┬───────────────┤      │
-                 │  │   Postgres   │     Redis     │      │
-                 │  └──────────────┴───────────────┘      │
-                 │       │                                │
-                 │       ▼                                │
-                 │  ┌──────────────────┐                  │
-                 │  │   Worker Pool    │                  │
-                 │  │  (goroutines)    │                  │
-                 │  └──────────────────┘                  │
-                 └────────────────────────────────────────┘
-```
-
----
-
-## Configuration
-
-`queuekitd` is configured via environment variables:
-
-| Variable               | Default        | Description                      |
-|------------------------|----------------|----------------------------------|
-| `QUEUEKIT_LISTEN_ADDR` | `:8080`        | HTTP listen address              |
-| `QUEUEKIT_API_KEY`     |                | API key for `/v1/*` auth         |
-| `QUEUEKIT_BACKEND`     | `postgres`     | Backend type: `postgres`/`redis` |
-| `QUEUEKIT_POSTGRES_DSN`|                | Postgres connection string       |
-| `QUEUEKIT_REDIS_ADDR`  | `localhost:6379`| Redis address                   |
-
----
-
-## Development
-
-```bash
-# Run tests
-make test
-
-# Run linter
-make lint
-
-# Build binaries
-make build
-
-# Run server locally
-make run
-```
-
----
-
-## Project Status
-
-This is a portfolio / learning project showcasing production-ready Go patterns:
-concurrency, reliability, and observability, with minimalist but usable dashboards.
-
-See [PLAN.md](PLAN.md) for the full implementation roadmap.
+QueueKit’s original code is available under the [MIT License](LICENSE). Dependencies retain their own licenses.
